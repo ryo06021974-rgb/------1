@@ -1,5 +1,6 @@
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 
 import openpyxl
 import streamlit as st
@@ -13,6 +14,7 @@ UNCHECKED_STATUS = "未確認"
 
 BASE_DIR = Path(__file__).resolve().parent
 EXCEL_PATH = BASE_DIR / EXCEL_FILE
+EXCEL_LOCK = Lock()
 
 REQUIRED_MEMBER_HEADERS = ["氏名", "クラス", "備考"]
 REQUIRED_PAYMENT_HEADERS = [
@@ -102,18 +104,38 @@ def format_member_choice(member):
     return member["name"]
 
 
-def expand_tables_to_used_rows(worksheet):
+def expand_tables_to_row(worksheet, target_row):
     for table in worksheet.tables.values():
         min_col, min_row, max_col, max_row = range_boundaries(table.ref)
-        if min_row == 1 and worksheet.max_row > max_row:
+        if min_row == 1 and target_row > max_row:
             table.ref = (
                 f"{get_column_letter(min_col)}{min_row}:"
-                f"{get_column_letter(max_col)}{worksheet.max_row}"
+                f"{get_column_letter(max_col)}{target_row}"
             )
 
 
-def append_payment(name, payment_date, amount, payment_method):
-    workbook = openpyxl.load_workbook(EXCEL_PATH)
+def row_has_payment_data(worksheet, row_number, header_map):
+    for header in REQUIRED_PAYMENT_HEADERS:
+        value = worksheet.cell(row=row_number, column=header_map[header]).value
+        if value not in (None, ""):
+            return True
+
+    return False
+
+
+def find_next_payment_row(worksheet, header_map):
+    last_data_row = 1
+    max_row = worksheet.max_row or 1
+
+    for row_number in range(2, max_row + 1):
+        if row_has_payment_data(worksheet, row_number, header_map):
+            last_data_row = row_number
+
+    return last_data_row + 1
+
+
+def get_saved_payment_row(row_number):
+    workbook = openpyxl.load_workbook(EXCEL_PATH, data_only=True)
 
     try:
         worksheet, _ = get_worksheet(
@@ -121,22 +143,77 @@ def append_payment(name, payment_date, amount, payment_method):
             PAYMENT_SHEET_NAME,
             REQUIRED_PAYMENT_HEADERS,
         )
-        registered_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        header_map = get_header_map(worksheet)
 
-        worksheet.append(
-            [
-                name,
-                payment_date.strftime("%Y-%m-%d"),
-                amount,
-                payment_method,
-                UNCHECKED_STATUS,
-                registered_at,
-            ]
-        )
-        expand_tables_to_used_rows(worksheet)
-        workbook.save(EXCEL_PATH)
+        return {
+            header: worksheet.cell(
+                row=row_number,
+                column=header_map[header],
+            ).value
+            for header in REQUIRED_PAYMENT_HEADERS
+        }
     finally:
         workbook.close()
+
+
+def value_as_text(value):
+    if value is None:
+        return ""
+
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+
+    return str(value).strip()
+
+
+def verify_payment_saved(row_number, expected_values):
+    saved_values = get_saved_payment_row(row_number)
+
+    for header, expected_value in expected_values.items():
+        if value_as_text(saved_values.get(header)) != value_as_text(expected_value):
+            return False
+
+    return True
+
+
+def append_payment(name, payment_date, amount, payment_method):
+    with EXCEL_LOCK:
+        workbook = openpyxl.load_workbook(EXCEL_PATH)
+
+        try:
+            worksheet, header_map = get_worksheet(
+                workbook,
+                PAYMENT_SHEET_NAME,
+                REQUIRED_PAYMENT_HEADERS,
+            )
+            added_row = find_next_payment_row(worksheet, header_map)
+            registered_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            payment_date_text = payment_date.strftime("%Y-%m-%d")
+            values_by_header = {
+                "氏名": name,
+                "入金日": payment_date_text,
+                "入金額": amount,
+                "入金方法": payment_method,
+                "管理確認": UNCHECKED_STATUS,
+                "登録日時": registered_at,
+            }
+
+            for header, value in values_by_header.items():
+                worksheet.cell(
+                    row=added_row,
+                    column=header_map[header],
+                    value=value,
+                )
+
+            expand_tables_to_row(worksheet, added_row)
+            workbook.save(EXCEL_PATH)
+        finally:
+            workbook.close()
+
+        if not verify_payment_saved(added_row, values_by_header):
+            raise RuntimeError("Excelへの保存確認に失敗しました")
+
+        return added_row, registered_at
 
 
 st.set_page_config(
@@ -145,6 +222,7 @@ st.set_page_config(
 )
 
 st.title("成人式同窓会 入金登録")
+st.caption(f"保存先: {EXCEL_PATH}")
 
 if not EXCEL_PATH.exists():
     st.error(f"{EXCEL_FILE} を app.py と同じフォルダに配置してください")
@@ -158,7 +236,8 @@ except Exception as error:
     st.stop()
 
 if not member_choices:
-    st.error("名簿シートから氏名を取得できませんでした")
+    st.error("名簿シートの「氏名」列に名前がありません")
+    st.caption(f"{EXCEL_FILE} の 名簿 シートで、2行目以降の氏名列に名前を入力してください")
     st.stop()
 
 with st.form("payment_form"):
@@ -186,13 +265,16 @@ if submitted:
         st.error("入金方法を選択してください")
     else:
         try:
-            append_payment(
+            added_row, registered_at = append_payment(
                 selected_member["name"],
                 payment_date,
                 int(amount),
                 payment_method,
             )
             st.success("登録しました")
+            st.caption(
+                f"{PAYMENT_SHEET_NAME}シートの{added_row}行目に追加しました / 登録日時: {registered_at}"
+            )
         except PermissionError:
             st.error("Excelファイルを保存できませんでした")
             st.caption("成人式.xlsx をExcelで開いている場合は、閉じてから再度登録してください")
